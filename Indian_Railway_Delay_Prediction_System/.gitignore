@@ -1,0 +1,17 @@
+# Environment variables
+.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+
+# Data artifacts (large raw downloads can be excluded or kept in raw/)
+*.log
+temp_railways/
+
+# OS files
+.DS_Store
+Thumbs.db

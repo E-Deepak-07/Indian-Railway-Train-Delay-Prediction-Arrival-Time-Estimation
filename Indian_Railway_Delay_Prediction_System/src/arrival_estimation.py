@@ -1,0 +1,162 @@
+"""
+Arrival Estimation Module
+Calculates precise estimated arrival and departure timestamps at Boarding and
+Destination stations, strictly distinguishing Scheduled, Reported, and Predicted values.
+Handles day rollover and uncertainty intervals.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Dict, Optional, Tuple
+from src.delay_prediction import StationDelayPrediction
+from src.train_status import FormattedTrainStatus
+from src.validation import RouteValidationResult
+
+
+@dataclass
+class StationArrivalEstimate:
+    station_name: str
+    station_code: str
+    scheduled_arrival_raw: str
+    scheduled_arrival_formatted: str
+    scheduled_departure_formatted: str
+    latest_reported_arrival: str
+    predicted_arrival: str
+    predicted_arrival_window: str  # e.g. "19:15 - 19:27 IST"
+    reported_delay_minutes: int
+    predicted_total_delay_minutes: int
+    estimated_additional_delay_minutes: int
+    last_updated_time: str
+    provenance_disclaimer: str
+
+
+@dataclass
+class JourneyArrivalEstimationSummary:
+    boarding_estimate: StationArrivalEstimate
+    destination_estimate: StationArrivalEstimate
+    total_segment_stops: int
+    journey_trend_summary: str
+    last_updated_time: str
+
+
+def _calculate_time_with_delay(
+    base_time_str: str,
+    journey_date: str,
+    delay_minutes: int,
+    day_offset: int = 0,
+) -> Tuple[datetime, str]:
+    """Adds delay minutes and day offset to a scheduled HH:MM:SS string."""
+    if not base_time_str or base_time_str == "None":
+        return datetime.now(), "Timetable Scheduled"
+
+    try:
+        parts = base_time_str.split(":")
+        hour = int(parts[0])
+        minute = int(parts[1])
+        base_dt = datetime.strptime(journey_date, "%Y-%m-%d") + timedelta(days=max(0, day_offset - 1))
+        scheduled_dt = base_dt.replace(hour=hour, minute=minute)
+        actual_dt = scheduled_dt + timedelta(minutes=delay_minutes)
+        return actual_dt, actual_dt.strftime("%H:%M IST (%d %b)")
+    except Exception:
+        return datetime.now(), f"{base_time_str} IST"
+
+
+def compute_arrival_estimations(
+    validation_result: RouteValidationResult,
+    train_status: FormattedTrainStatus,
+    prediction: StationDelayPrediction,
+) -> JourneyArrivalEstimationSummary:
+    """
+    Computes boarding and destination arrival estimations grounded in
+    scheduled timetable, current live report, and ML regression delay models.
+    """
+    journey_date = train_status.journey_date
+    b_stop = validation_result.boarding_stop or {}
+    d_stop = validation_result.destination_stop or {}
+
+    b_code = b_stop.get("station_code", "")
+    b_name = b_stop.get("station_name", "Boarding Station")
+    b_arr_raw = b_stop.get("arrival_time", "None")
+    b_dep_raw = b_stop.get("departure_time", "None")
+    b_day = int(b_stop.get("day", 1) or 1)
+
+    # For boarding: if origin station, use departure time
+    b_sched_target = b_arr_raw if b_arr_raw != "None" else b_dep_raw
+
+    d_code = d_stop.get("station_code", "")
+    d_name = d_stop.get("station_name", "Destination Station")
+    d_arr_raw = d_stop.get("arrival_time", "None")
+    d_dep_raw = d_stop.get("departure_time", "None")
+    d_day = int(d_stop.get("day", 1) or 1)
+
+    # 1. Boarding Calculations
+    rep_delay = train_status.reported_delay_minutes
+    pred_b_delay = prediction.predicted_boarding_delay
+    b_low, b_high = prediction.boarding_uncertainty_range
+
+    _, b_sched_fmt = _calculate_time_with_delay(b_sched_target, journey_date, 0, b_day)
+    _, b_dep_fmt = _calculate_time_with_delay(b_dep_raw, journey_date, 0, b_day)
+    _, b_rep_fmt = _calculate_time_with_delay(b_sched_target, journey_date, rep_delay, b_day)
+    _, b_pred_fmt = _calculate_time_with_delay(b_sched_target, journey_date, pred_b_delay, b_day)
+    dt_b_low, _ = _calculate_time_with_delay(b_sched_target, journey_date, b_low, b_day)
+    dt_b_high, _ = _calculate_time_with_delay(b_sched_target, journey_date, b_high, b_day)
+    b_window = f"{dt_b_low.strftime('%H:%M')} - {dt_b_high.strftime('%H:%M IST (%d %b)')}"
+
+    boarding_est = StationArrivalEstimate(
+        station_name=b_name,
+        station_code=b_code,
+        scheduled_arrival_raw=b_sched_target,
+        scheduled_arrival_formatted=b_sched_fmt,
+        scheduled_departure_formatted=b_dep_fmt,
+        latest_reported_arrival=b_rep_fmt,
+        predicted_arrival=b_pred_fmt,
+        predicted_arrival_window=b_window,
+        reported_delay_minutes=rep_delay,
+        predicted_total_delay_minutes=pred_b_delay,
+        estimated_additional_delay_minutes=prediction.estimated_additional_delay_at_boarding,
+        last_updated_time=train_status.last_updated_time,
+        provenance_disclaimer=(
+            "Scheduled Arrival is from the official published timetable. "
+            "Reported Arrival is based on the latest available tracking feed. "
+            "Predicted Arrival is generated by Machine Learning regression and is not a confirmed arrival."
+        ),
+    )
+
+    # 2. Destination Calculations
+    pred_d_delay = prediction.predicted_destination_delay
+    d_low, d_high = prediction.destination_uncertainty_range
+
+    _, d_sched_fmt = _calculate_time_with_delay(d_arr_raw, journey_date, 0, d_day)
+    _, d_dep_fmt = _calculate_time_with_delay(d_dep_raw, journey_date, 0, d_day)
+    _, d_rep_fmt = _calculate_time_with_delay(d_arr_raw, journey_date, rep_delay, d_day)
+    _, d_pred_fmt = _calculate_time_with_delay(d_arr_raw, journey_date, pred_d_delay, d_day)
+    dt_d_low, _ = _calculate_time_with_delay(d_arr_raw, journey_date, d_low, d_day)
+    dt_d_high, _ = _calculate_time_with_delay(d_arr_raw, journey_date, d_high, d_day)
+    d_window = f"{dt_d_low.strftime('%H:%M')} - {dt_d_high.strftime('%H:%M IST (%d %b)')}"
+
+    destination_est = StationArrivalEstimate(
+        station_name=d_name,
+        station_code=d_code,
+        scheduled_arrival_raw=d_arr_raw,
+        scheduled_arrival_formatted=d_sched_fmt,
+        scheduled_departure_formatted=d_dep_fmt,
+        latest_reported_arrival=d_rep_fmt,
+        predicted_arrival=d_pred_fmt,
+        predicted_arrival_window=d_window,
+        reported_delay_minutes=rep_delay,
+        predicted_total_delay_minutes=pred_d_delay,
+        estimated_additional_delay_minutes=prediction.estimated_additional_delay_at_destination,
+        last_updated_time=train_status.last_updated_time,
+        provenance_disclaimer=(
+            "Destination arrival accounts for historical delay recovery and line capacity congestion. "
+            "Predicted arrival is clearly distinct from actual reported train times."
+        ),
+    )
+
+    return JourneyArrivalEstimationSummary(
+        boarding_estimate=boarding_est,
+        destination_estimate=destination_est,
+        total_segment_stops=validation_result.stops_between_boarding_and_destination,
+        journey_trend_summary=prediction.delay_trend_description,
+        last_updated_time=train_status.last_updated_time,
+    )
